@@ -1,9 +1,11 @@
 import { useEffect, useState } from 'react';
 import { View, Text, TextInput, TouchableOpacity, FlatList, ScrollView, StyleSheet } from 'react-native';
+import { WebView } from 'react-native-webview';
 
-const API = 'http://192.168.1.124:3000/api';
+const API = 'http://192.168.1.12:3000/api';
 const clp = n => '$' + n.toLocaleString('es-CL');
 const TALLAS = ['S', 'M', 'L', 'XL'];
+const FORM_VACIO = { nombre: '', direccion: '', comuna: '', telefono: '' };
 
 export default function App() {
   const [pantalla, setPantalla] = useState('catalogo');
@@ -11,10 +13,10 @@ export default function App() {
   const [carrito, setCarrito] = useState([]);
   const [tallas, setTallas] = useState({});
   const [busca, setBusca] = useState('');
-  const [form, setForm] = useState({ nombre: '', direccion: '', comuna: '', telefono: '' });
-  const [pago, setPago] = useState('Tarjeta');
+  const [form, setForm] = useState(FORM_VACIO);
   const [msg, setMsg] = useState('');
-  const [pedido, setPedido] = useState(null);
+  const [pagoWeb, setPagoWeb] = useState(null);
+  const [resultado, setResultado] = useState(null);
 
   const cargar = () => {
     fetch(API + '/productos')
@@ -44,10 +46,10 @@ export default function App() {
     const it = carrito[idx];
     if (d > 0 && cantDe(it.id) >= prod(it.id).stock) { setMsg('No hay más stock.'); return; }
     setMsg('');
-    const nuevo = carrito.map((x, i) => (i === idx ? { ...x, cant: x.cant + d } : x)).filter(x => x.cant > 0);
-    setCarrito(nuevo);
+    setCarrito(carrito.map((x, i) => (i === idx ? { ...x, cant: x.cant + d } : x)).filter(x => x.cant > 0));
   };
 
+  // Crea el pedido en el servidor y abre Webpay dentro de la app
   const confirmar = async () => {
     if (!carrito.length) { setMsg('Agrega al menos un producto.'); return; }
     if (Object.values(form).some(v => !v.trim())) { setMsg('Completa todos los datos de despacho.'); return; }
@@ -55,22 +57,34 @@ export default function App() {
       const r = await fetch(API + '/pedidos', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ cliente: form, pago, items: carrito })
+        body: JSON.stringify({ cliente: form, pago: 'Webpay', items: carrito })
       });
       const data = await r.json();
-      if (!r.ok) { setMsg(data.error || 'No se pudo confirmar el pedido.'); return; }
-      setPedido(data);
-      setCarrito([]);
-      setForm({ nombre: '', direccion: '', comuna: '', telefono: '' });
+      if (!r.ok) { setMsg(data.error || 'No se pudo iniciar el pago.'); return; }
       setMsg('');
-      setPantalla('listo');
-      cargar();
+      setPagoWeb({ url: data.url, token: data.token });
+      setPantalla('pagar');
     } catch (e) {
       setMsg('No se pudo conectar con el servidor.');
     }
   };
 
+  // Se llama cuando Webpay devuelve al cliente a la tienda con el resultado
+  const terminarPago = url => {
+    const get = k => {
+      const m = url.match(new RegExp('[?&]' + k + '=([^&#]*)'));
+      return m ? decodeURIComponent(m[1]) : null;
+    };
+    const estado = get('pago') || 'error';
+    setResultado({ estado, pedido: get('pedido'), total: Number(get('total') || 0) });
+    if (estado === 'ok') { setCarrito([]); setForm(FORM_VACIO); }
+    setPagoWeb(null);
+    setPantalla('listo');
+    cargar();
+  };
+
   const lista = productos.filter(p => p.nombre.toLowerCase().includes(busca.toLowerCase()));
+  const titulos = { ok: 'Pago aprobado', rechazado: 'Pago rechazado', cancelado: 'Pago cancelado', error: 'Error en el pago' };
 
   return (
     <View style={s.app}>
@@ -153,24 +167,48 @@ export default function App() {
               keyboardType={c === 'telefono' ? 'phone-pad' : 'default'}
               value={form[c]} onChangeText={v => setForm({ ...form, [c]: v })} />
           ))}
-          <Text style={s.h2}>Método de pago</Text>
-          {[['Tarjeta', 'Tarjeta de crédito o débito'], ['Transferencia', 'Transferencia bancaria']].map(([v, t]) => (
-            <TouchableOpacity key={v} style={s.radio} onPress={() => setPago(v)}>
-              <View style={[s.dot, pago === v && s.dotOn]} /><Text>{t}</Text>
-            </TouchableOpacity>
-          ))}
+          <Text style={[s.gris, { marginTop: 16 }]}>El pago se realiza con tarjeta a través de Webpay Plus (ambiente de pruebas).</Text>
           <Text style={[s.total, { marginVertical: 12 }]}>Total: {clp(sub + desp)}</Text>
-          <TouchableOpacity style={s.btn} onPress={confirmar}><Text style={s.btnTxt}>Pagar ahora</Text></TouchableOpacity>
+          <TouchableOpacity style={s.btn} onPress={confirmar}><Text style={s.btnTxt}>Pagar con Webpay</Text></TouchableOpacity>
         </ScrollView>
       )}
 
-      {pantalla === 'listo' && pedido && (
+      {pantalla === 'pagar' && pagoWeb && (
+        <View style={{ flex: 1 }}>
+          <TouchableOpacity style={s.cancelar} onPress={() => { setPagoWeb(null); setPantalla('carrito'); }}>
+            <Text style={s.cancelarTxt}>Cancelar pago</Text>
+          </TouchableOpacity>
+          <WebView
+            originWhitelist={['*']}
+            source={{ html: '<html><body onload="document.forms[0].submit()"><form method="POST" action="' + pagoWeb.url + '"><input type="hidden" name="token_ws" value="' + pagoWeb.token + '" /></form><p style="font-family:sans-serif;padding:24px">Conectando con Webpay...</p></body></html>' }}
+            javaScriptEnabled
+            domStorageEnabled
+            thirdPartyCookiesEnabled
+            sharedCookiesEnabled
+            setSupportMultipleWindows={false}
+            userAgent="Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36"
+            onShouldStartLoadWithRequest={req => {
+              if (req.url.includes(':3000/?pago=')) { terminarPago(req.url); return false; }
+              return true;
+            }}
+            style={{ flex: 1 }}
+          />
+        </View>
+      )}
+
+      {pantalla === 'listo' && resultado && (
         <View style={{ padding: 24 }}>
-          <Text style={s.h2}>Pedido #{pedido.id} confirmado</Text>
-          <Text style={s.gris}>Total pagado: {clp(pedido.total)}</Text>
-          <Text style={s.gris}>Estado: {pedido.estado}</Text>
-          <TouchableOpacity style={[s.btn, { marginTop: 20 }]} onPress={() => setPantalla('catalogo')}>
-            <Text style={s.btnTxt}>Volver al catálogo</Text>
+          <Text style={s.h2}>{titulos[resultado.estado] || titulos.error}</Text>
+          {resultado.estado === 'ok' ? (
+            <View>
+              <Text style={s.gris}>Pedido #{resultado.pedido} confirmado</Text>
+              <Text style={s.gris}>Total pagado: {clp(resultado.total)}</Text>
+            </View>
+          ) : (
+            <Text style={s.gris}>No se completó el pago. Tu carrito sigue guardado para intentarlo de nuevo.</Text>
+          )}
+          <TouchableOpacity style={[s.btn, { marginTop: 20 }]} onPress={() => setPantalla(resultado.estado === 'ok' ? 'catalogo' : 'carrito')}>
+            <Text style={s.btnTxt}>{resultado.estado === 'ok' ? 'Volver al catálogo' : 'Volver al carrito'}</Text>
           </TouchableOpacity>
         </View>
       )}
@@ -210,7 +248,6 @@ const s = StyleSheet.create({
   resumen: { marginVertical: 16 },
   fila2: { flexDirection: 'row', justifyContent: 'space-between', paddingVertical: 4 },
   total: { fontWeight: '700', fontSize: 17 },
-  radio: { flexDirection: 'row', alignItems: 'center', gap: 10, paddingVertical: 8 },
-  dot: { width: 18, height: 18, borderRadius: 9, borderWidth: 2, borderColor: '#111' },
-  dotOn: { backgroundColor: '#FF5A36', borderColor: '#FF5A36' }
+  cancelar: { padding: 12, alignItems: 'center', borderBottomWidth: 1, borderColor: '#e5e5e5' },
+  cancelarTxt: { color: '#FF5A36', fontWeight: '700' }
 });
