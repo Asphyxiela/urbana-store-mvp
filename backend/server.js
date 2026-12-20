@@ -2,10 +2,17 @@ const express = require('express');
 const cors = require('cors');
 const path = require('path');
 const { DatabaseSync } = require('node:sqlite');
+const { WebpayPlus, Options, IntegrationApiKeys, IntegrationCommerceCodes, Environment } = require('transbank-sdk');
 
 const app = express();
 app.use(cors());
 app.use(express.json());
+app.use(express.urlencoded({ extended: true }));
+
+// Webpay Plus en ambiente de integración (pruebas, sin dinero real)
+const webpay = new WebpayPlus.Transaction(
+  new Options(IntegrationCommerceCodes.WEBPAY_PLUS, IntegrationApiKeys.WEBPAY, Environment.Integration)
+);
 
 // Base de datos
 const db = new DatabaseSync(path.join(__dirname, 'tienda.db'));
@@ -28,7 +35,12 @@ db.exec(`
     subtotal INTEGER NOT NULL,
     despacho INTEGER NOT NULL,
     total INTEGER NOT NULL,
-    estado TEXT NOT NULL DEFAULT 'Recibido'
+    estado TEXT NOT NULL DEFAULT 'Pendiente de pago',
+    pago_estado TEXT NOT NULL DEFAULT 'Pendiente',
+    buy_order TEXT,
+    token TEXT,
+    codigo_autorizacion TEXT,
+    tarjeta TEXT
   );
   CREATE TABLE IF NOT EXISTS pedido_items (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -40,7 +52,6 @@ db.exec(`
   );
 `);
 
-// Datos iniciales (solo si la tabla está vacía)
 if (db.prepare('SELECT COUNT(*) AS n FROM productos').get().n === 0) {
   const ins = db.prepare('INSERT INTO productos (nombre, cat, precio, stock) VALUES (?, ?, ?, ?)');
   [
@@ -61,8 +72,8 @@ app.get('/api/productos', (req, res) => {
   res.json(db.prepare('SELECT * FROM productos').all());
 });
 
-// Crear pedido (el precio se calcula en el servidor)
-app.post('/api/pedidos', (req, res) => {
+// Crear pedido e iniciar el pago en Webpay
+app.post('/api/pedidos', async (req, res) => {
   const { cliente = {}, pago, items } = req.body;
   const { nombre, direccion, comuna, telefono } = cliente;
   if (!nombre || !direccion || !comuna || !telefono) {
@@ -91,30 +102,76 @@ app.post('/api/pedidos', (req, res) => {
   const subtotal = lineas.reduce((s, l) => s + l.p.precio * l.cant, 0);
   const total = subtotal + DESPACHO;
 
+  let pedidoId;
   try {
     db.exec('BEGIN');
     const r = db.prepare(
       'INSERT INTO pedidos (fecha, nombre, direccion, comuna, telefono, pago, subtotal, despacho, total) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)'
-    ).run(new Date().toISOString(), nombre, direccion, comuna, telefono, pago || 'Tarjeta', subtotal, DESPACHO, total);
-    const pedidoId = Number(r.lastInsertRowid);
+    ).run(new Date().toISOString(), nombre, direccion, comuna, telefono, pago || 'Webpay', subtotal, DESPACHO, total);
+    pedidoId = Number(r.lastInsertRowid);
     const insItem = db.prepare(
       'INSERT INTO pedido_items (pedido_id, producto_id, talla, cant, precio_unit) VALUES (?, ?, ?, ?, ?)'
     );
-    const baja = db.prepare('UPDATE productos SET stock = stock - ? WHERE id = ?');
-    for (const l of lineas) {
-      insItem.run(pedidoId, l.p.id, l.talla, l.cant, l.p.precio);
-      baja.run(l.cant, l.p.id);
-    }
+    for (const l of lineas) insItem.run(pedidoId, l.p.id, l.talla, l.cant, l.p.precio);
     db.exec('COMMIT');
-    res.status(201).json({ id: pedidoId, subtotal, despacho: DESPACHO, total, estado: 'Recibido' });
   } catch (e) {
     db.exec('ROLLBACK');
     console.error(e);
-    res.status(500).json({ error: 'No se pudo guardar el pedido.' });
+    return res.status(500).json({ error: 'No se pudo guardar el pedido.' });
+  }
+
+  // Crear la transacción en Webpay (el stock se descuenta recién cuando el pago es aprobado)
+  try {
+    const buyOrder = 'P' + pedidoId + '-' + Date.now().toString(36);
+    const base = req.protocol + '://' + req.get('host');
+    const t = await webpay.create(buyOrder, 'S' + pedidoId, total, base + '/api/pagos/retorno');
+    db.prepare('UPDATE pedidos SET buy_order = ?, token = ? WHERE id = ?').run(buyOrder, t.token, pedidoId);
+    res.status(201).json({ id: pedidoId, subtotal, despacho: DESPACHO, total, estado: 'Pendiente de pago', token: t.token, url: t.url });
+  } catch (e) {
+    console.error(e);
+    db.prepare("UPDATE pedidos SET pago_estado = 'Error', estado = 'Error de pago' WHERE id = ?").run(pedidoId);
+    res.status(502).json({ error: 'No se pudo iniciar el pago con Webpay.' });
   }
 });
 
-// Listar pedidos (para administración y seguimiento)
+// Retorno desde Webpay: confirma el pago y redirige a la tienda
+app.all('/api/pagos/retorno', async (req, res) => {
+  const p = { ...req.query, ...(req.body || {}) };
+  try {
+    if (p.token_ws) {
+      const ped = db.prepare('SELECT * FROM pedidos WHERE token = ?').get(p.token_ws);
+      if (!ped) return res.redirect('/?pago=error');
+      if (ped.pago_estado === 'Pagado') return res.redirect('/?pago=ok&pedido=' + ped.id + '&total=' + ped.total);
+
+      const r = await webpay.commit(p.token_ws);
+      if (r.status === 'AUTHORIZED' && r.response_code === 0) {
+        const items = db.prepare('SELECT producto_id, cant FROM pedido_items WHERE pedido_id = ?').all(ped.id);
+        db.exec('BEGIN');
+        db.prepare("UPDATE pedidos SET pago_estado = 'Pagado', estado = 'Recibido', codigo_autorizacion = ?, tarjeta = ? WHERE id = ?")
+          .run(String(r.authorization_code || ''), String((r.card_detail && r.card_detail.card_number) || ''), ped.id);
+        const baja = db.prepare('UPDATE productos SET stock = MAX(stock - ?, 0) WHERE id = ?');
+        for (const i of items) baja.run(i.cant, i.producto_id);
+        db.exec('COMMIT');
+        return res.redirect('/?pago=ok&pedido=' + ped.id + '&total=' + ped.total);
+      }
+      db.prepare("UPDATE pedidos SET pago_estado = 'Rechazado', estado = 'Pago rechazado' WHERE id = ?").run(ped.id);
+      return res.redirect('/?pago=rechazado&pedido=' + ped.id);
+    }
+
+    // Sin token_ws: el cliente anuló el pago o se acabó el tiempo
+    const ped = db.prepare('SELECT * FROM pedidos WHERE buy_order = ?').get(String(p.TBK_ORDEN_COMPRA || ''));
+    if (ped && ped.pago_estado === 'Pendiente') {
+      db.prepare("UPDATE pedidos SET pago_estado = 'Cancelado', estado = 'Pago cancelado' WHERE id = ?").run(ped.id);
+    }
+    return res.redirect('/?pago=cancelado' + (ped ? '&pedido=' + ped.id : ''));
+  } catch (e) {
+    try { db.exec('ROLLBACK'); } catch (_) {}
+    console.error(e);
+    return res.redirect('/?pago=error');
+  }
+});
+
+// Listar pedidos
 app.get('/api/pedidos', (req, res) => {
   const pedidos = db.prepare('SELECT * FROM pedidos ORDER BY id DESC').all();
   const getItems = db.prepare(
