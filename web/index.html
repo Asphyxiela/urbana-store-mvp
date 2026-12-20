@@ -57,11 +57,7 @@
       <input id="comuna" required>
       <label for="telefono">Teléfono</label>
       <input id="telefono" type="tel" required>
-      <fieldset>
-        <legend>Método de pago</legend>
-        <label class="radio"><input type="radio" name="pago" value="Tarjeta" checked> Tarjeta de crédito o débito</label>
-        <label class="radio"><input type="radio" name="pago" value="Transferencia"> Transferencia bancaria</label>
-      </fieldset>
+      <p class="vacio">El pago se realiza con tarjeta a través de Webpay Plus (ambiente de pruebas).</p>
       <button class="btn" type="submit">Pagar ahora</button>
       <p id="mensaje" class="mensaje" role="status" hidden></p>
     </form>
@@ -163,7 +159,7 @@ $("checkout").addEventListener("submit", async e => {
       comuna: $("comuna").value,
       telefono: $("telefono").value
     },
-    pago: document.querySelector('input[name="pago"]:checked').value,
+    pago: "Webpay",
     items: carrito
   };
   try {
@@ -174,16 +170,40 @@ $("checkout").addEventListener("submit", async e => {
     });
     const data = await r.json();
     if (!r.ok) { m.textContent = data.error || "No se pudo confirmar el pedido."; m.className = "mensaje error"; return; }
-    m.textContent = "Pedido #" + data.id + " confirmado. Total pagado: " + clp(data.total) + ".";
+    m.textContent = "Redirigiendo a Webpay...";
     m.className = "mensaje ok";
-    carrito = []; e.target.reset();
-    await cargarProductos();
+    const f = document.createElement("form");
+    f.method = "POST";
+    f.action = data.url;
+    const inp = document.createElement("input");
+    inp.type = "hidden";
+    inp.name = "token_ws";
+    inp.value = data.token;
+    f.appendChild(inp);
+    document.body.appendChild(f);
+    f.submit();
   } catch (err) {
     m.textContent = "No se pudo conectar con el servidor.";
     m.className = "mensaje error";
   }
 });
 ["buscar", "categoria", "precio"].forEach(id => $(id).addEventListener("input", pintarCatalogo));
+const q = new URLSearchParams(location.search);
+if (q.get("pago")) {
+  const m = $("mensaje");
+  const est = q.get("pago");
+  const textos = {
+    ok: "Pago aprobado. Pedido #" + q.get("pedido") + " confirmado por " + clp(Number(q.get("total"))) + ".",
+    rechazado: "El pago fue rechazado. Puedes intentarlo de nuevo.",
+    cancelado: "Cancelaste el pago. No se hizo ningún cobro.",
+    error: "Ocurrió un error con el pago."
+  };
+  m.textContent = textos[est] || textos.error;
+  m.className = est === "ok" ? "mensaje ok" : "mensaje error";
+  m.hidden = false;
+  history.replaceState(null, "", location.pathname);
+  m.scrollIntoView();
+}
 cargarProductos();
 </script>
 </body>
